@@ -4289,6 +4289,9 @@ impl Group {
     }
 
     fn release_composition_inputs(&mut self) {
+        if let Some(scripts) = self.scripts.as_mut() {
+            scripts.destroy_text_cache(&self.renderer);
+        }
         self.volumes.take();
         self.shadows.take();
         self.lights.clear();

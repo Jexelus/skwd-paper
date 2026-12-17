@@ -8,6 +8,64 @@ mod images;
 mod models;
 
 const MAX_PARTICLE_SIM_FACTOR: f32 = 10.0;
+const MAX_TEXT_CACHE_ENTRIES: usize = 96;
+
+struct CachedText {
+    index: usize,
+    revision: u64,
+    text: String,
+    texture: crate::vk::SceneTexture,
+    bounds: paper_scene::text::Bounds,
+    layout: ([f32; 2], [f32; 2]),
+    fingerprint: u64,
+    last_used: u64,
+}
+
+fn text_fingerprint(
+    rendered: &paper_scene::text::Rendered,
+    layout: ([f32; 2], [f32; 2]),
+    bounds: paper_scene::text::Bounds,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    rendered.texture.pixels.as_ref().hash(&mut hasher);
+    rendered.texture.text_batch.hash(&mut hasher);
+    rendered.texture.width.hash(&mut hasher);
+    rendered.texture.height.hash(&mut hasher);
+    for value in bounds.size.into_iter().chain(bounds.offset).chain(layout.0).chain(layout.1) {
+        value.to_bits().hash(&mut hasher);
+    }
+    match hasher.finish() {
+        0 => 1,
+        hash => hash,
+    }
+}
+
+fn insert_text_cache(
+    cache: &mut Vec<CachedText>,
+    renderer: &crate::vk::Renderer,
+    clock: &mut u64,
+    mut entry: CachedText,
+) {
+    let _ = renderer.wait_render();
+    if let Some(position) = cache.iter().position(|known| {
+        known.index == entry.index && known.revision == entry.revision && known.text == entry.text
+    }) {
+        let previous = cache.remove(position);
+        renderer.destroy_scene_texture(previous.texture);
+    }
+    while cache.len() >= MAX_TEXT_CACHE_ENTRIES {
+        let Some((position, _)) = cache.iter().enumerate().min_by_key(|(_, entry)| entry.last_used)
+        else {
+            break;
+        };
+        let evicted = cache.remove(position);
+        renderer.destroy_scene_texture(evicted.texture);
+    }
+    *clock = clock.wrapping_add(1);
+    entry.last_used = *clock;
+    cache.push(entry);
+}
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -72,6 +130,9 @@ pub(super) struct Scripts {
     native: Option<(serde_json::Value, paper_scene::model::Properties)>,
     layouts: Vec<Layout>,
     text: Vec<(usize, usize, ScriptText)>,
+    text_fingerprints: Vec<u64>,
+    text_cache: Vec<CachedText>,
+    text_cache_clock: u64,
     backdrops: Vec<TextBackdrop>,
     backdrop_texture: Option<usize>,
     #[cfg(test)]
@@ -93,6 +154,13 @@ pub(super) struct Scripts {
 impl Scripts {
     pub fn animated(&self) -> bool {
         self.keyframes.animated() || self.host.as_ref().is_some_and(SceneScripts::animated)
+    }
+
+    pub fn destroy_text_cache(&mut self, renderer: &crate::vk::Renderer) {
+        let _ = renderer.wait_render();
+        for entry in self.text_cache.drain(..) {
+            renderer.destroy_scene_texture(entry.texture);
+        }
     }
 
     pub fn take(
@@ -124,12 +192,13 @@ impl Scripts {
         order.dedup_by_key(|(_, rank)| *rank);
         let layouts =
             model.layers.iter().map(|l| Layout::new(l, scene, model.canvas, properties)).collect();
-        let text = model
+        let text: Vec<(usize, usize, ScriptText)> = model
             .layers
             .iter_mut()
             .enumerate()
             .filter_map(|(i, l)| Some((i, slots[i], l.script_text.take()?)))
             .collect();
+        let text_fingerprints = vec![0u64; text.len()];
         let images = model
             .layers
             .iter()
@@ -147,7 +216,10 @@ impl Scripts {
             native,
             keyframes: std::mem::take(&mut model.keyframes),
             layouts,
+            text_fingerprints,
             text,
+            text_cache: Vec::new(),
+            text_cache_clock: 0,
             backdrops: Vec::new(),
             backdrop_texture: None,
             #[cfg(test)]
@@ -748,10 +820,16 @@ impl Group {
             }
         }
         let mut text_layout_changed = false;
-        for (index, slot, text) in &mut scripts.text {
+        let text_cache = &mut scripts.text_cache;
+        let text_cache_clock = &mut scripts.text_cache_clock;
+        let text_fingerprints = &mut scripts.text_fingerprints;
+        let layouts = &mut scripts.layouts;
+        let backdrops = &mut scripts.backdrops;
+        for (text_position, (index, slot, text)) in scripts.text.iter_mut().enumerate() {
             let Some(wanted) = states[*index].as_ref().and_then(|s| s.text.as_ref()) else {
                 continue;
             };
+            let revision_before = text.style_revision;
             let mode = if self
                 .fx
                 .iter()
@@ -764,7 +842,7 @@ impl Group {
             };
             text.set_mode(mode);
             if text.has_rejection()
-                && objects.get(&scripts.layouts[*index].id).is_some_and(|object| {
+                && objects.get(&layouts[*index].id).is_some_and(|object| {
                     text.rejected(
                         wanted,
                         object,
@@ -776,9 +854,56 @@ impl Group {
                 continue;
             }
             let previous_style = objects
-                .get(&scripts.layouts[*index].id)
+                .get(&layouts[*index].id)
                 .and_then(|object| text.update_style(object, properties));
             if wanted == &text.shown && !text.needs_render {
+                continue;
+            }
+            let revision = text.style_revision;
+            let style_changed = revision != revision_before;
+            let old_shown = text.shown.clone();
+            let old_fingerprint = text_fingerprints[text_position];
+            let old_layout = (layouts[*index].size, layouts[*index].offset);
+            let old_bounds = text.bounds;
+            if let Some(position) = text_cache.iter().position(|entry| {
+                entry.index == *index && entry.revision == revision && entry.text == *wanted
+            }) {
+                let entry = text_cache.remove(position);
+                let previous = std::mem::replace(&mut self.textures[*slot], entry.texture);
+                if !style_changed && !old_shown.is_empty() && old_shown != *wanted {
+                    insert_text_cache(
+                        text_cache,
+                        &self.renderer,
+                        text_cache_clock,
+                        CachedText {
+                            index: *index,
+                            revision: revision_before,
+                            text: old_shown,
+                            texture: previous,
+                            bounds: old_bounds,
+                            layout: old_layout,
+                            fingerprint: old_fingerprint,
+                            last_used: 0,
+                        },
+                    );
+                } else {
+                    self.renderer.wait_render()?;
+                    self.renderer.destroy_scene_texture(previous);
+                }
+                let layout_changed = layouts[*index].size != entry.layout.0
+                    || layouts[*index].offset != entry.layout.1;
+                (layouts[*index].size, layouts[*index].offset) = entry.layout;
+                text_fingerprints[text_position] = entry.fingerprint;
+                text.accepted(entry.bounds);
+                if let Some(backdrop) =
+                    backdrops.iter_mut().find(|backdrop| backdrop.layer == *index)
+                {
+                    backdrop.bounds = entry.bounds;
+                    backdrop.padding = text.effect_padding();
+                }
+                text.shown.clone_from(wanted);
+                text.needs_render = false;
+                text_layout_changed |= layout_changed;
                 continue;
             }
             #[cfg(test)]
@@ -790,7 +915,27 @@ impl Group {
                 }
                 continue;
             };
-            let object_slot = paper_scene::model::object_index(scene, &scripts.layouts[*index].id);
+            let rendered_layout = rendered.layout();
+            let fingerprint = text_fingerprint(&rendered, rendered_layout, rendered.bounds);
+            if text_fingerprints[text_position] != 0
+                && text_fingerprints[text_position] == fingerprint
+            {
+                let layout_changed = layouts[*index].size != rendered_layout.0
+                    || layouts[*index].offset != rendered_layout.1;
+                (layouts[*index].size, layouts[*index].offset) = rendered_layout;
+                text.accepted(rendered.bounds);
+                if let Some(backdrop) =
+                    backdrops.iter_mut().find(|backdrop| backdrop.layer == *index)
+                {
+                    backdrop.bounds = rendered.bounds;
+                    backdrop.padding = text.effect_padding();
+                }
+                text.shown.clone_from(wanted);
+                text.needs_render = false;
+                text_layout_changed |= layout_changed;
+                continue;
+            }
+            let object_slot = paper_scene::model::object_index(scene, &layouts[*index].id);
             let payload = rendered.texture.payload_bytes();
             if let (Some(resources), Some(object_slot)) = (&resources, object_slot)
                 && resources.replacement(object_slot, payload).is_err()
@@ -842,12 +987,29 @@ impl Group {
                 return Err(error);
             }
             let previous = std::mem::replace(&mut self.textures[*slot], replacement);
-            self.renderer.destroy_scene_texture(previous);
-            (scripts.layouts[*index].size, scripts.layouts[*index].offset) = rendered.layout();
+            if !style_changed && !old_shown.is_empty() && old_shown != *wanted {
+                insert_text_cache(
+                    text_cache,
+                    &self.renderer,
+                    text_cache_clock,
+                    CachedText {
+                        index: *index,
+                        revision: revision_before,
+                        text: old_shown,
+                        texture: previous,
+                        bounds: old_bounds,
+                        layout: old_layout,
+                        fingerprint: old_fingerprint,
+                        last_used: 0,
+                    },
+                );
+            } else {
+                self.renderer.destroy_scene_texture(previous);
+            }
+            text_fingerprints[text_position] = fingerprint;
+            (layouts[*index].size, layouts[*index].offset) = rendered_layout;
             text.accepted(rendered.bounds);
-            if let Some(backdrop) =
-                scripts.backdrops.iter_mut().find(|backdrop| backdrop.layer == *index)
-            {
+            if let Some(backdrop) = backdrops.iter_mut().find(|backdrop| backdrop.layer == *index) {
                 backdrop.bounds = rendered.bounds;
                 backdrop.padding = text.effect_padding();
             }

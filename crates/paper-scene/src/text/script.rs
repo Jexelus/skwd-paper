@@ -110,6 +110,7 @@ pub struct ScriptText {
     raster: super::Raster,
     pub shown: String,
     pub needs_render: bool,
+    pub style_revision: u64,
     rejected: Option<(String, Style, Option<u64>)>,
 }
 
@@ -127,7 +128,11 @@ pub struct Style {
 
 impl ScriptText {
     pub fn set_mode(&mut self, mode: super::RasterMode) {
-        self.needs_render |= self.raster.mode != mode;
+        let changed = self.raster.mode != mode;
+        if changed {
+            self.style_revision = self.style_revision.wrapping_add(1);
+        }
+        self.needs_render |= changed;
         self.raster.mode = mode;
     }
 
@@ -179,6 +184,7 @@ impl ScriptText {
         self.limits = limits;
         self.raster = raster;
         self.needs_render |= changed;
+        self.style_revision = self.style_revision.wrapping_add(1);
         Some(previous)
     }
 
@@ -240,6 +246,7 @@ impl ScriptText {
         self.limits = style.limits;
         self.raster = style.raster;
         self.needs_render = style.needs_render;
+        self.style_revision = self.style_revision.wrapping_add(1);
     }
 
     pub fn effect_padding(&self) -> Option<[f32; 2]> {
@@ -306,6 +313,7 @@ pub fn render(
         raster: super::Raster::of(mode, object),
         shown: text.clone(),
         needs_render: false,
+        style_revision: 0,
         rejected: None,
     };
     let rendered = prepared.render(&text)?;
@@ -372,6 +380,7 @@ mod tests {
             raster: super::super::Raster::of(super::super::RasterMode::Direct, &Value::Null),
             shown: "Same text".into(),
             needs_render: false,
+            style_revision: 0,
             rejected: None,
         }
     }
@@ -440,6 +449,7 @@ mod tests {
             raster: super::super::Raster::of(super::super::RasterMode::Direct, &Value::Null),
             shown: "WWW iii 123".into(),
             needs_render: false,
+            style_revision: 0,
             rejected: None,
         };
         let before = text.render(&text.shown).unwrap();
