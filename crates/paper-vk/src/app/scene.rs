@@ -7513,7 +7513,8 @@ pub(super) fn run_scene(
                 target.dispatch_until(next_frame)?;
                 continue;
             }
-            next_frame = now + frame_gap;
+            let scheduled = next_frame + frame_gap;
+            next_frame = if scheduled < now { now + frame_gap } else { scheduled };
             if animated || mouse_driven || pending_advance {
                 let time = epoch.elapsed().as_secs_f32();
                 let dt = now

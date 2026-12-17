@@ -1165,7 +1165,8 @@ impl Target {
             if now >= deadline || self.app.closed {
                 return Ok(());
             }
-            let timeout_ms = deadline.duration_since(now).as_millis().min(10_000) as i32;
+            let remaining = deadline.saturating_duration_since(now);
+            let timeout_ms = remaining.as_millis().min(10_000) as i32;
             if let Some(guard) = self.conn.prepare_read() {
                 use std::os::fd::AsRawFd;
                 let mut pfd = [libc::pollfd {
@@ -1174,11 +1175,29 @@ impl Target {
                     revents: 0,
                 }];
                 let mut mirrors = self.mirror_pollfds();
-                let nready = poll_with(&mut pfd, &mut mirrors, timeout_ms.max(1));
+                let nready = if timeout_ms > 0 {
+                    poll_with(&mut pfd, &mut mirrors, timeout_ms)
+                } else {
+                    let ready = poll_with(&mut pfd, &mut mirrors, 0);
+                    if ready == 0 {
+                        drop(guard);
+                        let left = deadline.saturating_duration_since(std::time::Instant::now());
+                        if !left.is_zero() {
+                            std::thread::sleep(left.min(std::time::Duration::from_micros(500)));
+                        }
+                        continue;
+                    }
+                    ready
+                };
                 if nready > 0 && pfd[0].revents != 0 {
                     let _ = guard.read();
                 } else {
                     drop(guard);
+                }
+            } else {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if !left.is_zero() {
+                    std::thread::sleep(left.min(std::time::Duration::from_micros(500)));
                 }
             }
         }
