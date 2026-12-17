@@ -52,6 +52,10 @@
 - **Что сделать для системы:** установить `directx-shader-compiler` (extra) либо положить
   `libdxcompiler.so` в `~/.local/lib/` — движок подхватит его при следующем старте рендерера.
   В форке имеет смысл добавить это в зависимости/документацию и предупреждение при отсутствии DXC.
+  **Сделано 2026-12-17:** установлен `directx-shader-compiler 1.10.2611-1` (`/usr/lib/libdxcompiler.so`);
+  `effect_compile_audit` без env: `backend=hlsl/dxc scenes=36 passes=1937 failures=0`;
+  `ryogami.service` перезапущен; `/usr/bin/skwd-wall-vk --scene-thumbnail-worker` для 3050043876 и
+  3027298897 — 0 `hidden effect unavailable` / 0 ошибок компиляции.
 - Добавлен диагностический пример `crates/paper-scene/examples/effect_compile_audit.rs`.
 
 ---
