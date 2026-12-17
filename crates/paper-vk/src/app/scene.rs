@@ -3698,14 +3698,20 @@ impl Group {
     }
 
     fn compose(&mut self, time: f32, dt: f32) -> Result<()> {
+        self.advance(time, dt)?;
+        self.render(time, dt)
+    }
+
+    /// Advances CPU simulation and uploads/mutates GPU resources for one frame.
+    /// Callers that want to overlap simulation with the previous frame's GPU work
+    /// can call this ahead of `render` while that frame is still in flight.
+    fn advance(&mut self, time: f32, dt: f32) -> Result<()> {
         if self.frozen {
             return Ok(());
         }
         self.particle_frame = self.particle_frame.wrapping_add(1);
         self.composed_at = time;
-        let logical_canvas = [self.canvas.0.max(1.0), self.canvas.1.max(1.0)];
         let clock = self.frame_clock(time, dt);
-        let screen = (self.target.extent.width, self.target.extent.height);
         if !self.videos.is_empty() || !self.image_videos.is_empty() {
             self.renderer.wait_render()?;
         }
@@ -3736,6 +3742,18 @@ impl Group {
         // Let the scripted CPU phase overlap the previous frame's GPU work; finish
         // that frame before mutating any GPU resources it may still be reading.
         self.renderer.wait_render()?;
+        Ok(())
+    }
+
+    /// Records and submits the scene command buffer for an already advanced frame.
+    fn render(&mut self, time: f32, dt: f32) -> Result<()> {
+        if self.frozen {
+            return Ok(());
+        }
+        let logical_canvas = [self.canvas.0.max(1.0), self.canvas.1.max(1.0)];
+        let clock = self.frame_clock(time, dt);
+        let screen = (self.target.extent.width, self.target.extent.height);
+        let scripted = self.scripts.as_ref().and_then(|scripts| scripts.host.as_ref()).is_some();
         let quads = &self.quads;
         for puppet in self.puppets.iter_mut().filter(|puppet| !puppet.shown) {
             if puppet_shown(quads, puppet) {
@@ -6969,6 +6987,9 @@ pub(super) fn run_scene(
     let mut suspended_at: Option<Instant> = None;
     let mut idle_paused = false;
     let mut retired_presentations: Vec<RetiredScenePresentation> = Vec::new();
+    let mut prepared: Option<(f32, f32)> = None;
+    let mut rendered_time = 0.0f32;
+    let sync_present = std::env::var_os("SKWD_VK_SYNC_PRESENT").is_some();
 
     loop {
         target.pump()?;
@@ -6984,6 +7005,7 @@ pub(super) fn run_scene(
             break;
         }
         if target.take_resized()? {
+            prepared = None;
             if target.surface_count() == n_surf {
                 let new_dims: Vec<_> = (0..n_surf).map(|si| target.size_at(si)).collect();
                 if let Some(view) = group.target.viewport
@@ -7169,6 +7191,9 @@ pub(super) fn run_scene(
             }
         }
         let request = ctl.poll();
+        if request.is_some() {
+            prepared = None;
+        }
         group.sync_audio_source(&ctl);
         target.sync_widgets(&mut ctl);
         if let Some(req) = request {
@@ -7331,6 +7356,7 @@ pub(super) fn run_scene(
             continue;
         }
         if let Some(outputs) = ctl.retained_outputs.take() {
+            prepared = None;
             wayland::Target::retain_reexec_outputs(&outputs);
             target.retain_outputs(&outputs)?;
             for (last, surface) in last_buffers.iter_mut().zip(&target.app.surfaces) {
@@ -7355,10 +7381,12 @@ pub(super) fn run_scene(
         }
         let surface_changed = ctl.take_surface_change();
         if surface_changed {
+            prepared = None;
             presented = false;
             render_pending.fill(true);
         }
         if ctl.freeze_pending() && !render_pending.iter().any(|pending| *pending) {
+            prepared = None;
             let frame = target
                 .app
                 .surfaces
@@ -7403,6 +7431,7 @@ pub(super) fn run_scene(
         if !ctl.freeze_pending()
             && ((presented && ctl.render_paused(fade_start.is_some())) || idle_should_pause)
         {
+            prepared = None;
             if idle_should_pause {
                 idle_paused = true;
                 if let Some(audio) = &mut ctl.audio {
@@ -7415,6 +7444,7 @@ pub(super) fn run_scene(
             continue;
         }
         if !property_frame && let Some(started) = suspended_at.take() {
+            prepared = None;
             let now = Instant::now();
             let suspended_for = now.saturating_duration_since(started);
             epoch += suspended_for;
@@ -7475,14 +7505,16 @@ pub(super) fn run_scene(
             frame_gap
         };
         let frame_driven = animated || fade_start.is_some() || mouse_driven;
-        if frame_driven && !property_frame && !ctl.paused {
+        let pending_advance = prepared.is_some();
+        let mut rendered_this_iteration = false;
+        if (frame_driven || pending_advance) && !property_frame && !ctl.paused {
             let now = Instant::now();
             if now < next_frame {
                 target.dispatch_until(next_frame)?;
                 continue;
             }
             next_frame = now + frame_gap;
-            if animated || mouse_driven {
+            if animated || mouse_driven || pending_advance {
                 let time = epoch.elapsed().as_secs_f32();
                 let dt = now
                     .duration_since(last_sim)
@@ -7490,7 +7522,16 @@ pub(super) fn run_scene(
                     .clamp(SCENE_FRAME_DT_MIN, SCENE_FRAME_DT_MAX);
                 last_sim = now;
                 group.sync_sound_states(&ctl);
-                group.compose(time, dt)?;
+                let (frame_time, frame_dt) =
+                    if let Some((prepared_time, prepared_dt)) = prepared.take() {
+                        (prepared_time, prepared_dt)
+                    } else {
+                        group.advance(time, dt)?;
+                        (time, dt)
+                    };
+                group.render(frame_time, frame_dt)?;
+                rendered_this_iteration = true;
+                rendered_time = frame_time;
                 animated = group.animated();
                 group.apply_script_sounds(&mut ctl);
                 render_pending.fill(true);
@@ -7505,6 +7546,7 @@ pub(super) fn run_scene(
             && fade_start.is_none()
             && !animated
             && !mouse_driven
+            && prepared.is_none()
             && !render_pending.iter().any(|pending| *pending)
         {
             let elapsed = epoch.elapsed().as_secs_f32();
@@ -7576,6 +7618,27 @@ pub(super) fn run_scene(
                     )?;
                 } else {
                     presenters[gi].present(&group.target, bi)?;
+                }
+                if rendered_this_iteration
+                    && prepared.is_none()
+                    && !sync_present
+                    && dmabuf_present
+                    && shared_pool
+                    && !fade_step.render_transition
+                    && fade_start.is_none()
+                    && !ctl.paused
+                    && !property_frame
+                    && !ctl.freeze_pending()
+                    && (animated || mouse_driven)
+                {
+                    let next_time = next_frame.saturating_duration_since(epoch).as_secs_f32();
+                    let next_dt =
+                        (next_time - rendered_time).clamp(SCENE_FRAME_DT_MIN, SCENE_FRAME_DT_MAX);
+                    group.sync_sound_states(&ctl);
+                    group.advance(next_time, next_dt)?;
+                    group.apply_script_sounds(&mut ctl);
+                    animated = group.animated();
+                    prepared = Some((next_time, next_dt));
                 }
                 if dmabuf_present {
                     presenters[gi].wait_render()?;
