@@ -4903,6 +4903,105 @@ fn image_effect_dimensions(layer: &paper_scene::model::Layer) -> Option<(u32, u3
     })
 }
 
+fn layer_composite_references(model: &SceneModel) -> BTreeSet<String> {
+    let layer_passes =
+        model.layers.iter().flat_map(|layer| &layer.effects).flat_map(|effect| &effect.passes);
+    let material_passes = model
+        .layers
+        .iter()
+        .filter_map(|layer| layer.material.as_ref())
+        .map(|material| &material.pass)
+        .chain(model.meshes.iter().flat_map(|mesh| &mesh.materials).map(|material| &material.pass));
+    let mut referenced = BTreeSet::new();
+    for (_, binding) in layer_passes.chain(material_passes).flat_map(|pass| &pass.binds) {
+        if let EffectBind::LayerComposite { layer, .. } = binding {
+            referenced.insert(layer.clone());
+        }
+    }
+    referenced
+}
+
+/// Clip heavily scaled-up image layers to the visible canvas so their effect
+/// workspaces cannot shrink the visible scene into a tiny texture that is
+/// then stretched back over the whole screen.
+fn clip_upscaled_layers(
+    model: &mut SceneModel,
+    dimensions: SceneDimensions,
+    referenced: &BTreeSet<String>,
+) -> HashMap<usize, [f32; 4]> {
+    let canvas = (dimensions.logical[0], dimensions.logical[1]);
+    let mut clips = HashMap::new();
+    for (index, layer) in model.layers.iter_mut().enumerate() {
+        if !layer.visible
+            || layer.kind != paper_scene::model::LayerKind::Image
+            || layer.texture_name.is_none()
+            || layer.angle.abs() > 1e-6
+            || layer.puppet.is_some()
+            || layer.material.is_some()
+            || layer.spritesheet
+            || layer.passthrough
+            || layer.copy_background
+            || layer.solid
+            || layer.texture.system_texture.is_some()
+            || layer.texture.video.is_some()
+            || !layer.texture.frames.is_empty()
+            || layer.texture.stream.is_some()
+            || !layer.texture.pages.is_empty()
+            || referenced.contains(&layer.id)
+        {
+            continue;
+        }
+        let simple_geometry = match &layer.geometry {
+            None => None,
+            Some(geometry)
+                if geometry.spatial.is_none()
+                    && geometry.offset == [0.0, 0.0]
+                    && geometry.transform.b.abs() < 1e-4
+                    && geometry.transform.c.abs() < 1e-4
+                    && geometry.transform.a > 0.0
+                    && geometry.transform.d > 0.0 =>
+            {
+                Some((geometry.transform.a, geometry.transform.d))
+            }
+            Some(_) => continue,
+        };
+        let native = (layer.texture.img_width as f32, layer.texture.img_height as f32);
+        let (width, height) = (layer.size.0.abs(), layer.size.1.abs());
+        if width <= 0.0 || height <= 0.0 || (width <= native.0 && height <= native.1) {
+            continue;
+        }
+        let (left, top) = (layer.center.0 - width * 0.5, layer.center.1 - height * 0.5);
+        let (right, bottom) = (left + width, top + height);
+        let (x0, x1) = (left.max(0.0), right.min(canvas.0));
+        let (y0, y1) = (top.max(0.0), bottom.min(canvas.1));
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let (visible_w, visible_h) = (x1 - x0, y1 - y0);
+        if (visible_w - width).abs() < 0.5 && (visible_h - height).abs() < 0.5 {
+            continue;
+        }
+        let (uvw, uvh) = layer.texture.uv_scale();
+        let uv = [
+            uvw * (x0 - left) / width,
+            uvh * (y0 - top) / height,
+            uvw * (x1 - left) / width,
+            uvh * (y1 - top) / height,
+        ];
+        if uv.iter().any(|value| !value.is_finite()) {
+            continue;
+        }
+        layer.center = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        layer.size = (visible_w, visible_h);
+        if let Some((scale_x, scale_y)) = simple_geometry {
+            layer.scale = (scale_x, scale_y);
+        }
+        layer.geometry = None;
+        clips.insert(index, uv);
+    }
+    clips
+}
+
 fn layer_effect_dimensions(
     layer: &paper_scene::model::Layer,
     dimensions: SceneDimensions,
@@ -4912,8 +5011,12 @@ fn layer_effect_dimensions(
     {
         return bounded_effect_dimensions(f64::from(width.abs()), f64::from(height.abs()));
     }
-    if let Some(size) = image_effect_dimensions(layer) {
-        return size;
+    if let Some(native) = image_effect_dimensions(layer) {
+        let displayed = effect_dimensions_for(layer.size, dimensions);
+        return bounded_effect_dimensions(
+            f64::from(native.0.max(displayed.0)),
+            f64::from(native.1.max(displayed.1)),
+        );
     }
     if layer.is_text() {
         return bounded_effect_dimensions(
@@ -5237,6 +5340,8 @@ fn build_group(
     for layer in &mut model.layers {
         layer.fit_viewport((dimensions.logical[0], dimensions.logical[1]), dimensions.raster);
     }
+    let referenced_layers = layer_composite_references(model);
+    let uv_clips = clip_upscaled_layers(model, dimensions, &referenced_layers);
     let (canvas_w, canvas_h) =
         viewport.map_or(dimensions.raster, |view| (view.raster[0], view.raster[1]));
     let mut renderer =
@@ -5476,6 +5581,11 @@ fn build_group(
     let (puppets, clip_planes) =
         create_puppets(&mut renderer, model, &mut layer_slots, &mut textures, target.extent)?;
     let mut quads = quads(model, &layer_slots, (dimensions.logical[0], dimensions.logical[1]));
+    for (index, uv) in &uv_clips {
+        if let Some(quad) = quads.get_mut(*index) {
+            quad.uv = *uv;
+        }
+    }
     let animations: Vec<LayerAnimation> = model
         .layers
         .iter()
@@ -5648,6 +5758,7 @@ fn build_group(
         pass_cap,
         fx_limit,
         dynamic_chains: &mut dynamic_chains,
+        uv_clips: &uv_clips,
     };
     for index in chain_admission_order(&model.layers, scripted, &model.dependencies) {
         let text_prefix_dynamic = model.layers[index].is_text()

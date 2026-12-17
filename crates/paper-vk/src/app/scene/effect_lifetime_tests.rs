@@ -169,11 +169,43 @@ fn source_model(fragment: &[u8], intermediate: bool) -> SceneModel {
 }
 
 #[test]
+fn oversized_upscaled_image_clips_effect_workspace_to_canvas() {
+    let mut model = source_model(b"void main(){gl_FragColor=vec4(1.0);}", false);
+    model.canvas = (64.0, 64.0);
+    let dimensions = scene_dimensions_for(model.canvas, 4096);
+    {
+        let layer = &mut model.layers[0];
+        layer.material = None;
+        layer.texture_name = Some("probe".into());
+        layer.size = (128.0, 128.0);
+        layer.center = (32.0, 32.0);
+        layer.geometry = Some(paper_scene::model::Geometry {
+            spatial: None,
+            depth_scale: 1.0,
+            transform: paper_scene::affine::Affine::new([32.0, 32.0], [1.0, 1.0], 0.0),
+            size: [128.0, 128.0],
+            offset: [0.0, 0.0],
+        });
+    }
+    let referenced = layer_composite_references(&model);
+    let clips = clip_upscaled_layers(&mut model, dimensions, &referenced);
+    assert_eq!(clips.get(&0), Some(&[0.25, 0.25, 0.75, 0.75]));
+    let layer = &model.layers[0];
+    assert_eq!(layer.center, (32.0, 32.0));
+    assert_eq!(layer.size, (64.0, 64.0));
+    assert!(layer.geometry.is_none());
+    assert_eq!(layer_effect_dimensions(layer, dimensions), (64, 64));
+}
+
+#[test]
 fn dynamic_source_extent() {
     let mut model = source_model(b"void main(){gl_FragColor=vec4(1.0);}", false);
     let layer = &mut model.layers[0];
     let dimensions = scene_dimensions_for(model.canvas, 4096);
-    assert_eq!(layer_effect_dimensions(layer, dimensions), (32, 32));
+    // Scaled-up source images need their displayed pixel footprint, not the
+    // smaller native texture size, or effects such as colorblend blur the
+    // whole screen by sampling the scene into a tiny target.
+    assert_eq!(layer_effect_dimensions(layer, dimensions), (64, 64));
     for kind in
         [paper_scene::model::MediaTexture::Current, paper_scene::model::MediaTexture::Previous]
     {

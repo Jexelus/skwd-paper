@@ -41,6 +41,7 @@ pub(super) struct FxBuilder<'ctx, 'device> {
     pub pass_cap: usize,
     pub fx_limit: usize,
     pub dynamic_chains: &'ctx mut usize,
+    pub uv_clips: &'ctx std::collections::HashMap<usize, [f32; 4]>,
 }
 
 impl FxBuilder<'_, '_> {
@@ -529,7 +530,7 @@ impl FxBuilder<'_, '_> {
                 .then(|| layer.atlas_frames())
                 .flatten()
                 .map(|frames| frames[0]);
-            let (base_texture, base_uv, base_axes) = match snapshot_slot {
+            let (base_texture, mut base_uv, base_axes) = match snapshot_slot {
                 Some(slot) if layer.copy_background => (slot, [0.0, 0.0, 1.0, 1.0], None),
                 _ => (
                     skin.map_or(input.layer_slot, |(source, _)| source),
@@ -537,6 +538,9 @@ impl FxBuilder<'_, '_> {
                     atlas.map(|frame| frame.axes),
                 ),
             };
+            if let Some(uv) = self.uv_clips.get(&index) {
+                base_uv = *uv;
+            }
             let full_rect = [fx_w as f32 / 2.0, fx_h as f32 / 2.0, fx_w as f32, fx_h as f32];
             let base_quad = vk::SceneQuad {
                 uv_axes: base_axes,

@@ -123,6 +123,7 @@ impl Group {
             .and_then(|value| value.parse().ok())
             .unwrap_or(usize::MAX);
         let fx_limit = super::dynamic_chain_limit();
+        let uv_clips = std::collections::HashMap::new();
         let staged = FxBuilder {
             mirror: false,
             renderer: &mut self.renderer,
@@ -143,6 +144,7 @@ impl Group {
             pass_cap,
             fx_limit,
             dynamic_chains: &mut dynamic_chains,
+            uv_clips: &uv_clips,
         }
         .layer(
             &mut layer,
