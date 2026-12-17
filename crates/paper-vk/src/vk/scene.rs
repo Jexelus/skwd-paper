@@ -2080,6 +2080,18 @@ impl Renderer {
     }
 
     pub fn submit_scene_batch(&mut self) -> Result<()> {
+        self.finish_scene_batch(true)
+    }
+
+    /// Submits the recorded scene command buffer without waiting for completion.
+    /// The next command-buffer use (`begin_scene_batch` / `begin_frame_cmd` /
+    /// `submit_fenced`) waits for the previous submission before touching its
+    /// resources. Callers must keep GPU resources untouched until then.
+    pub fn submit_scene_batch_async(&mut self) -> Result<()> {
+        self.finish_scene_batch(false)
+    }
+
+    fn finish_scene_batch(&mut self, wait: bool) -> Result<()> {
         unsafe {
             if self.scene_timestamp_active {
                 self.device.cmd_write_timestamp(
@@ -2092,6 +2104,9 @@ impl Renderer {
             self.device.end_command_buffer(self.cmd)?;
             let cmds = [self.cmd];
             self.submit_fenced(&[vk::SubmitInfo::default().command_buffers(&cmds)])?;
+            if !wait && !self.scene_timestamp_active {
+                return Ok(());
+            }
             self.wait_render()?;
             if self.scene_timestamp_active {
                 let mut values = [0u64; 2];

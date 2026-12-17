@@ -3637,11 +3637,15 @@ impl Group {
         Ok(())
     }
 
-    fn submit_scene(&mut self) -> Result<()> {
+    fn submit_scene(&mut self, asynchronous: bool) -> Result<()> {
         if let Some(history) = &self.scene_history {
             self.renderer.record_scene_history(&self.target, history)?;
         }
-        self.renderer.submit_scene_batch()?;
+        if asynchronous {
+            self.renderer.submit_scene_batch_async()?;
+        } else {
+            self.renderer.submit_scene_batch()?;
+        }
         self.complete_image_samples();
         Ok(())
     }
@@ -3649,7 +3653,7 @@ impl Group {
     fn update_scene_history(&mut self) -> Result<()> {
         if self.scene_history.is_some() {
             self.renderer.begin_scene_batch()?;
-            self.submit_scene()?;
+            self.submit_scene(false)?;
         }
         Ok(())
     }
@@ -3702,6 +3706,9 @@ impl Group {
         let logical_canvas = [self.canvas.0.max(1.0), self.canvas.1.max(1.0)];
         let clock = self.frame_clock(time, dt);
         let screen = (self.target.extent.width, self.target.extent.height);
+        if !self.videos.is_empty() || !self.image_videos.is_empty() {
+            self.renderer.wait_render()?;
+        }
         for video in self.videos.iter_mut().chain(self.image_videos.values_mut()) {
             video.advance(f64::from(time))?;
         }
@@ -3721,8 +3728,14 @@ impl Group {
                 puppet.sample_authored(time, dt, scripted)?;
             }
         }
+        if !self.image_samples.is_empty() {
+            self.renderer.wait_render()?;
+        }
         self.step_particles(clock)?;
         self.advance_scripts(time, dt)?;
+        // Let the scripted CPU phase overlap the previous frame's GPU work; finish
+        // that frame before mutating any GPU resources it may still be reading.
+        self.renderer.wait_render()?;
         let quads = &self.quads;
         for puppet in self.puppets.iter_mut().filter(|puppet| !puppet.shown) {
             if puppet_shown(quads, puppet) {
@@ -4082,7 +4095,7 @@ impl Group {
             if !volumes_composed {
                 self.record_volumes()?;
             }
-            self.submit_scene()
+            self.submit_scene(false)
         } else {
             let layers = vk::SceneLayers {
                 quads: &quads,
@@ -4096,7 +4109,8 @@ impl Group {
             if !volumes_composed {
                 self.record_volumes()?;
             }
-            self.submit_scene()
+            let asynchronous = std::env::var_os("SKWD_VK_SYNC_SUBMIT").is_none();
+            self.submit_scene(asynchronous)
         }
     }
 
