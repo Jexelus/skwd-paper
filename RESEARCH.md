@@ -82,6 +82,28 @@
 - Тесты: `paper-scene` 1591 passed (4 новых в `tex_cache::tests`); `skwd-wall-vk` 487 passed,
   6 падений — средовые (`disk scratch required`/sandbox, не связаны с текстурами).
 
+### 0.2 Деплой форка на живую систему (2026-12-17)
+
+- Собраны release-бинарники: `VULKAN_INCLUDE_DIR=~/.cache/skwd-build/Vulkan-Headers/include
+  cargo build --release --locked -p skwd-paper -p skwd-wall-vk -p skwd-wall-still`.
+- Установлены в `/usr/bin/` (как в пакете `skwd-paper-bin`):
+  - `/usr/bin/skwd-paper-v2` ← `target/release/skwd-paper` (`9c33245b…`);
+  - `/usr/bin/skwd-wall-vk` (`8ea76a65…`);
+  - `/usr/bin/skwd-wall-still` (`327936e2…`).
+- Бэкап оригиналов: `~/.local/share/ryoku-wp-engine/original-bin/` (+ `SHA256SUMS`).
+- Для применения остановлены `ryogami.service`, старый `skwd-paper-v2` (PID 3955) и рендерер,
+  затем сервис запущен заново. Сейчас живут новые PID: ryogami 127798, paper 127840, vk 127849.
+- Проверка на живых обоях `2101561987` (ASCENSION): в `~/.cache/ryogami/paper.log`:
+  `BC7 texture compression textures=27 cache_hits=1 raw_mib=111.34 encoded_mib=27.87 saved_mib=83.47`,
+  `scene resources ... texture_bytes=38904352` (было ~126.6 МБ), `first scene frame committed`,
+  0 `hidden effect unavailable` на новом рендерере; `nvidia-smi` у `skwd-wall-vk` 299 МиБ.
+- **Откат:** скопировать файлы из `~/.local/share/ryoku-wp-engine/original-bin/` обратно в `/usr/bin/`
+  (`sudo install -m 0755 ...`), остановить `ryogami.service` + `pkill -x skwd-paper-v2` +
+  `pkill -x skwd-wall-vk`, запустить `systemctl --user start ryogami.service`.
+- **Важно:** бинарники принадлежат пакету `skwd-paper-bin`; `ryoku update`/`pacman -Syu` может
+  перезаписать их оригиналом. Чтобы закрепить форк, позже нужен свой пакет (или `paths.paperBin`
+  на пользовательскую сборку).
+
 ---
 
 ## 1. Как устроено сейчас
