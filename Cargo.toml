@@ -33,6 +33,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 webp = "0.3.1"
+texture-compressor = { version = "0.2.4", features = ["parallel"] }
 
 [profile.release]
 opt-level = 3

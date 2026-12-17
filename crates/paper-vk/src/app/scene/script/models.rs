@@ -254,6 +254,10 @@ impl Group {
             slots: HashMap::new(),
             reused: 0,
             reused_bytes: 0,
+            bc7_textures: 0,
+            bc7_cache_hits: 0,
+            bc7_raw_bytes: 0,
+            bc7_encoded_bytes: 0,
         };
         let mut textures = Vec::new();
         let mut quads = Vec::new();

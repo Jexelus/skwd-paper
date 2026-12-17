@@ -26,6 +26,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode"] }
 texpresso = { workspace = true }
+texture-compressor = { workspace = true }
 hassle-rs = "0.12"
 swash = "0.2.10"
 

@@ -20,6 +20,7 @@ pub mod script;
 pub mod shader;
 pub mod sound;
 pub mod tex;
+pub mod tex_cache;
 pub mod text;
 
 #[cfg(test)]

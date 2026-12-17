@@ -842,6 +842,10 @@ struct TextureInterner<'a> {
     slots: HashMap<TextureKey, usize>,
     reused: usize,
     reused_bytes: usize,
+    bc7_textures: usize,
+    bc7_cache_hits: usize,
+    bc7_raw_bytes: usize,
+    bc7_encoded_bytes: usize,
 }
 
 impl<'a> TextureInterner<'a> {
@@ -854,6 +858,10 @@ impl<'a> TextureInterner<'a> {
             slots: HashMap::new(),
             reused: 0,
             reused_bytes: 0,
+            bc7_textures: 0,
+            bc7_cache_hits: 0,
+            bc7_raw_bytes: 0,
+            bc7_encoded_bytes: 0,
         }
     }
 
@@ -870,10 +878,26 @@ impl<'a> TextureInterner<'a> {
             }
             return Ok(slot);
         }
+        let compressed = if !key.text && renderer.supports_bc() && paper_scene::tex_cache::enabled()
+        {
+            let dir = paper_scene::tex_cache::cache_dir();
+            paper_scene::tex_cache::compress(&key.pixels, Some(&dir)).map(|outcome| {
+                self.bc7_textures += 1;
+                if outcome.cache_hit {
+                    self.bc7_cache_hits += 1;
+                }
+                self.bc7_raw_bytes += key.pixels.bytes();
+                self.bc7_encoded_bytes += outcome.pixels.bytes();
+                outcome.pixels
+            })
+        } else {
+            None
+        };
         let uploaded = if key.text {
             renderer.create_text_texture(&key.pixels, key.sampling, key.text_batch.as_ref())
         } else {
-            renderer.create_scene_texture_pixels(&key.pixels, key.clamp, key.nearest, key.sampling)
+            let pixels = compressed.as_ref().unwrap_or(&key.pixels);
+            renderer.create_scene_texture_pixels(pixels, key.clamp, key.nearest, key.sampling)
         };
         let uploaded = match uploaded {
             Ok(uploaded) => uploaded,
@@ -5858,6 +5882,10 @@ fn build_group(
     let unique_textures = texture_interner.slots.len();
     let reused_textures = texture_interner.reused;
     let reused_payload_bytes = texture_interner.reused_bytes;
+    let bc7_textures = texture_interner.bc7_textures;
+    let bc7_cache_hits = texture_interner.bc7_cache_hits;
+    let bc7_raw_bytes = texture_interner.bc7_raw_bytes;
+    let bc7_encoded_bytes = texture_interner.bc7_encoded_bytes;
     let uploaded_payload_bytes =
         texture_interner.slots.keys().map(|key| key.bytes()).sum::<usize>();
     let videos = std::mem::take(&mut texture_interner.videos);
@@ -5878,6 +5906,16 @@ fn build_group(
             / 1_048_576.0,
         "skwd-wall-vk: released decoded scene texture payloads after GPU upload"
     );
+    if bc7_textures > 0 {
+        tracing::info!(
+            textures = bc7_textures,
+            cache_hits = bc7_cache_hits,
+            raw_mib = bc7_raw_bytes as f64 / 1_048_576.0,
+            encoded_mib = bc7_encoded_bytes as f64 / 1_048_576.0,
+            saved_mib = bc7_raw_bytes.saturating_sub(bc7_encoded_bytes) as f64 / 1_048_576.0,
+            "skwd-wall-vk: BC7 texture compression"
+        );
+    }
     let chained = !fx.is_empty() || !mirror_fx.is_empty();
     let ndc_quad = if chained { Some(renderer.create_quad_buffer_ndc()?) } else { None };
     let ndc_quad_d3d = if chained { Some(renderer.create_quad_buffer_ndc_d3d()?) } else { None };

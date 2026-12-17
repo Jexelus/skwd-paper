@@ -58,6 +58,30 @@
   3027298897 — 0 `hidden effect unavailable` / 0 ошибок компиляции.
 - Добавлен диагностический пример `crates/paper-scene/examples/effect_compile_audit.rs`.
 
+### 0.1 BC7-кэш текстур (реализовано)
+
+- Новый модуль `crates/paper-scene/src/tex_cache.rs`: RGBA8 → BC7 (`texture-compressor 0.2.4`,
+  `Effort::Balanced`, `encode_parallel`/rayon), все mip-уровни сохраняются. Дисковый кэш
+  `~/.cache/skwd-wall/scene-textures/<sha256>.bc7` (ключ = уровни+размеры+effort+версия),
+  чтение с валидацией, атомарная запись 0600, очистка LRU до 512 МиБ.
+  Переключатели: `SKWD_PAPER_BC7=0` (выключить), `SKWD_PAPER_BC7_EFFORT=fast|balanced|quality`.
+- Интеграция: `TextureInterner::intern_key` (`crates/paper-vk/src/app/scene.rs`) сжимает только
+  `Rgba8`-текстуры (≥16 КиБ), когда `renderer.supports_bc()` и это не text-текстура; при ошибке
+  откатывается на RGBA8. В лог добавлена строка `skwd-wall-vk: BC7 texture compression`.
+- Замеры на `we:3050043876` (offscreen capture):
+  - 10 уникальных текстур: **178.69 МиБ → 44.75 МиБ** (−133.94 МиБ);
+  - `scene resources texture_bytes`: **224 750 080 → 79 106 560 Б** (−138.9 МиБ; оценка сцены
+    607 → ~468 МиБ);
+  - второй запуск: `cache_hits=10`, холодный первый запуск +1.5 с (capture 3.13 → 4.60 с),
+    тёплый 3.09 с (на уровне несжатого);
+  - качество: PSNR off vs BC7 у Black Hole 62.2 dB (maxdiff 9), верхние 650 строк активной сцены 51.5 dB
+    (правый нижний угол — аудио-виджет, он меняется от живого звука).
+- `Black Hole` (2610843611): 3 текстуры 138.5 → 34.6 МиБ; `texture_bytes` 146.78 → 37.32 МБ.
+- Бенч `bc7_bench` (16 потоков, 178.7 МиБ): Fast 0.33 с / 47.9 dB, Balanced 1.68 с / 50.5 dB,
+  Quality 1.87 с / 50.6 dB.
+- Тесты: `paper-scene` 1591 passed (4 новых в `tex_cache::tests`); `skwd-wall-vk` 487 passed,
+  6 падений — средовые (`disk scratch required`/sandbox, не связаны с текстурами).
+
 ---
 
 ## 1. Как устроено сейчас

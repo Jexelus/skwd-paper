@@ -2904,6 +2904,10 @@ fn material_failure_releases_resources() -> Result<()> {
             slots: HashMap::new(),
             reused: 0,
             reused_bytes: 0,
+            bc7_textures: 0,
+            bc7_cache_hits: 0,
+            bc7_raw_bytes: 0,
+            bc7_encoded_bytes: 0,
         };
         let mut slots = vec![0; model.layers.len()];
         let mut quads = quads(&model, &slots, model.canvas);

@@ -109,6 +109,10 @@ impl Renderer {
         self.foreign_queue
     }
 
+    pub fn supports_bc(&self) -> bool {
+        self.bc_supported
+    }
+
     pub fn new(
         display: *mut c_void,
         wl_surface: *mut c_void,
