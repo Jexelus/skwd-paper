@@ -1581,13 +1581,13 @@ impl SceneScripts {
                         callback.call::<_, ()>((index,))?;
                     }
                 }
-                let invoke: Function = ctx.globals().get("__invoke")?;
+                let invoke: Function = ctx.globals().get("__invokeUpdate")?;
                 for &index in if updates { &self.updates[..] } else { &[] } {
                     if Instant::now() >= self.deadline.get() {
                         break;
                     }
                     invoked += 1;
-                    if let Err(error) = invoke.call::<_, ()>((index, "update")) {
+                    if let Err(error) = invoke.call::<_, ()>((index,)) {
                         let error = js_error(&ctx, &error);
                         self.diagnostics.push(format!("script {index} stopped: {error:#}"));
                         tracing::warn!("SceneScript {index} stopped: {error:#}");
@@ -1606,7 +1606,8 @@ impl SceneScripts {
                 if Instant::now() >= self.deadline.get() {
                     return Err(Exception::throw_message(&ctx, JOB_BUDGET_EXHAUSTED));
                 }
-                ctx.globals().get::<_, Function>(RETIRE_LAYERS)?.call::<_, ()>(())
+                ctx.globals().get::<_, Function>(RETIRE_LAYERS)?.call::<_, ()>(())?;
+                Ok(())
             })();
             result.map_err(|e| js_error(&ctx, &e))
         });

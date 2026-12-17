@@ -277,7 +277,14 @@ function __coerce(value, key) {
     return value;
 }
 function __nativeField(value, key, state) {
-    value = __coerce(value, key);
+    if (!(value instanceof __Vector)) {
+        if (typeof value === 'number' && !__vectors.has(key)) {
+            const convert = state?.policy?.numbers[key]?.convert ?? Math.fround;
+            if (convert === Math.trunc && (!Number.isFinite(value) || value < 0)) return value;
+            return convert(value);
+        }
+        value = __coerce(value, key);
+    }
     if (value instanceof __Vector && key === 'size') return new Vec2(Math.fround(value.x), Math.fround(value.y));
     if (value instanceof __Vector) return new Vec3(Math.fround(value.x), Math.fround(value.y), Math.fround(value.z));
     if (typeof value !== 'number') return value;
@@ -285,8 +292,15 @@ function __nativeField(value, key, state) {
     if (convert === Math.trunc && (!Number.isFinite(value) || value < 0)) return value;
     return convert(value);
 }
+function __readNativeField(value, key, state) {
+    if (value instanceof Vec3) return new Vec3(value.x, value.y, value.z);
+    if (value instanceof Vec2) return new Vec2(value.x, value.y);
+    if (value instanceof Vec4) return new Vec4(value.x, value.y, value.z, value.w);
+    return __nativeField(value, key, state);
+}
 function __copiesNativeField(state, object, key) {
     if (!__nativeValueField(state, key)) return false;
+    if (state?.readonly && !state.readonly.has(key)) return true;
     const descriptor = Object.getOwnPropertyDescriptor(object, key);
     return descriptor && 'value' in descriptor && (descriptor.configurable || descriptor.writable);
 }
@@ -359,10 +373,14 @@ Object.defineProperties = {defineProperties(object, descriptors) {
     return object;
 }}.defineProperties;
 function __plain(value, key) {
-    if (value instanceof __Vector) {
-        let parts = __vectorComponents.filter(k => k in value).map(k => value[k]);
-        if (key === 'angles') parts = parts.map(n => n * Math.PI / 180);
-        return parts.join(' ');
+    if (value instanceof Vec3) {
+        if (key === 'angles') return (value.x * Math.PI / 180) + ' ' + (value.y * Math.PI / 180) + ' ' + (value.z * Math.PI / 180);
+        return value.x + ' ' + value.y + ' ' + value.z;
+    }
+    if (value instanceof Vec2) return value.x + ' ' + value.y;
+    if (value instanceof Vec4) {
+        if (key === 'angles') return (value.x * Math.PI / 180) + ' ' + (value.y * Math.PI / 180) + ' ' + (value.z * Math.PI / 180) + ' ' + (value.w * Math.PI / 180);
+        return value.x + ' ' + value.y + ' ' + value.z + ' ' + value.w;
     }
     return value;
 }
@@ -384,7 +402,7 @@ function __wrap(value, path, key, eager = false, converted = false, owner = null
         return proxy;
     }
     if (!value || typeof value !== 'object') return value;
-    const state = __objectPath.test(path) ? {phase:__alive, slot:Number(path.slice(__objectPrefix.length)), initial:__initial[Number(path.slice(__objectPrefix.length))]} : null;
+    const state = __objectPath.test(path) ? {phase:__alive, slot:Number(path.slice(__objectPrefix.length)), initial:__initial[Number(path.slice(__objectPrefix.length))], readonly:new Set()} : null;
     owner = state ?? owner;
     const nested = path.startsWith(__objectPrefix) && !state;
     const effect = __effectPath.test(path);
@@ -421,7 +439,7 @@ function __wrap(value, path, key, eager = false, converted = false, owner = null
             if (!descriptor || descriptor.configurable || descriptor.writable) return undefined;
         }
         const child = target[k];
-        if (__nativeValueField(state, k)) return __copiesNativeField(state, target, k) ? __nativeField(child, k, state) : child;
+        if (__nativeValueField(state, k)) return __copiesNativeField(state, target, k) ? __readNativeField(child, k, state) : child;
         if (typeof k !== 'string' || wrapped.has(k) || (!__vectors.has(k) && (!child || typeof child !== 'object'))) return child;
         const descriptor = Object.getOwnPropertyDescriptor(target, k);
         if (!descriptor || (!descriptor.configurable && !descriptor.writable)) return child;
@@ -449,10 +467,17 @@ function __wrap(value, path, key, eager = false, converted = false, owner = null
         const p = path + '/' + String(k).replace(/~/g,'~0').replace(/\//g,'~1');
         const json = changed && !__nativeWrite ? JSON.stringify(__plain(descriptor.value, k)) ?? 'null' : null;
         const defined = Reflect.defineProperty(target, k, descriptor);
-        if (defined && changed) {
-            wrapped.delete(k);
-            if (!__nativeWrite && __ownsSlot(owner)) __queueSerializedNative(p, json, effect && k === 'visible'
-                && typeof previous === 'boolean' && typeof descriptor.value === 'boolean');
+        if (defined) {
+            if (state?.readonly) {
+                const actual = Object.getOwnPropertyDescriptor(target, k);
+                if (actual && 'value' in actual && actual.writable) state.readonly.delete(k);
+                else state.readonly.add(k);
+            }
+            if (changed) {
+                wrapped.delete(k);
+                if (!__nativeWrite && __ownsSlot(owner)) __queueSerializedNative(p, json, effect && k === 'visible'
+                    && typeof previous === 'boolean' && typeof descriptor.value === 'boolean');
+            }
         }
         return defined;
     }, deleteProperty(target, k) {
@@ -463,6 +488,7 @@ function __wrap(value, path, key, eager = false, converted = false, owner = null
         const removed = Reflect.deleteProperty(target, k);
         if (removed) {
             wrapped.delete(k);
+            state?.readonly?.delete(k);
             if (native) (deleted ??= new Set()).add(k);
         }
         return removed;
@@ -476,9 +502,12 @@ function __wrap(value, path, key, eager = false, converted = false, owner = null
             return written;
         }
         if (state?.phase === __retired) return true;
-        const descriptor = Object.getOwnPropertyDescriptor(target, k);
-        if (descriptor && (!('value' in descriptor) || !descriptor.writable)) return Reflect.set(target, k, v, receiver);
-        v = __nativeValueField(state, k) ? __nativeField(v, k, state) : __coerce(v, k);
+        if (!state || state.readonly?.has(k)) {
+            const descriptor = Object.getOwnPropertyDescriptor(target, k);
+            if (descriptor && (!('value' in descriptor) || !descriptor.writable)) return Reflect.set(target, k, v, receiver);
+        }
+        const native = __nativeValueField(state, k);
+        v = native ? __nativeField(v, k, state) : __coerce(v, k);
         if (state && k === __scaleProperty && v instanceof __Vector) v = __nativeField(v, k, state);
         const previous = target[k];
         if (!(previous instanceof __Vector && v instanceof __Vector && __vectorComponents.every(component => previous[component] === v[component])) && previous !== v) {
@@ -487,7 +516,7 @@ function __wrap(value, path, key, eager = false, converted = false, owner = null
             const numericVector = v instanceof __Vector && __vectors.has(k)
                 && typeof v.x === 'number' && typeof v.y === 'number'
                 && (typeof v.z === 'number' || (!('z' in v) && !('w' in v)));
-            const stored = __nativeValueField(state, k) ? v : v instanceof __Vector
+            const stored = native ? v : v instanceof __Vector
                 ? numericVector
                     ? __wrap(k === 'size' || k === 'parallaxDepth' || k === 'padding' ? new Vec2(v.x,v.y) : new Vec3(v.x,v.y,v.z),p,k,true,true,owner)
                     : __wrap(__plain(v,k),p,k,true,false,owner)
@@ -1231,7 +1260,7 @@ function __pathLayer(path) { return path.startsWith(__objectPrefix) ? __layers[N
 const __shaderConstantPath = /\/constantshadervalues\//;
 function __scriptValue(module) {
     const value = __nativeValue(module.object, module.key);
-    if (typeof value !== 'string' || !__shaderConstantPath.test(module.path)) return value;
+    if (typeof value !== 'string' || !module.shaderConstant) return value;
     const parts = value.trim().split(/\s+/);
     const vector = [Vec2, Vec3, Vec4][parts.length - __vectorDimensions.two];
     return vector && parts.every(part => Number.isFinite(Number(part))) ? new vector(value) : value;
@@ -1241,13 +1270,14 @@ function __prepareModule(index, path) {
     if (!Object.hasOwn(object, 'getAnimation')) Object.defineProperty(object, 'getAnimation', {
         value: name => __getAnimation(object, path.slice(0, path.lastIndexOf('/')), name)
     });
-    const module = {ns:{}, object, key, path, layer:__pathLayer(path), override:__instanceOverridePath.test(path), disabled:false, failed:null, retired:false, index, cursor:false, compiling:true, assets:new Set()};
+    const module = {ns:{}, object, key, path, state:__layerStates.get(object), shaderConstant:__shaderConstantPath.test(path), layer:__pathLayer(path), override:__instanceOverridePath.test(path), disabled:false, failed:null, retired:false, index, cursor:false, compiling:true, assets:new Set()};
     __modules[index] = module;
     __current = module;
 }
 function __register(index, ns) {
     const module = __modules[index];
     module.ns = ns;
+    module.update = typeof ns.update === 'function' ? ns.update : null;
     module.cursor = __cursorHooks.some(name => typeof ns[name] === 'function');
     module.compiling = false;
     __current = null;
@@ -1273,6 +1303,25 @@ function __valueCallback(m, name, ...args) {
         if (m.override && m.layer?.instance && Object.hasOwn(m.layer.instance, m.key)) m.layer.instance[m.key] = result;
     } catch (error) {
         (m.failed ??= new Set()).add(name);
+        throw error;
+    }
+}
+function __invokeUpdate(index) {
+    const m = __modules[index];
+    if (!m || m.disabled || !m.update || m.failed?.has('update')) return;
+    try {
+        const value = __scriptValue(m);
+        const copy = value instanceof __Vector && !__copiesNativeField(m.state ?? __layerStates.get(m.object), m.object, m.key);
+        const previous = __current;
+        __current = m;
+        let result;
+        try { result = m.update(copy ? value.copy() : value); }
+        finally { try { __runJobs(); } finally { __current = previous; } }
+        if (result === undefined) return;
+        __nativeSet(m.object, m.key, result);
+        if (m.override && m.layer?.instance && Object.hasOwn(m.layer.instance, m.key)) m.layer.instance[m.key] = result;
+    } catch (error) {
+        (m.failed ??= new Set()).add('update');
         throw error;
     }
 }
